@@ -22,8 +22,11 @@ object NostrReviewPublisher {
      */
     private val publishScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** 外部签名器(如 NIP-46 远端)可能慢，超时按发布失败处理，让上层落到草稿态可重发。 */
-    private const val REVIEW_PUBLISH_TIMEOUT_MS = 60_000L
+    /**
+     * 覆盖 NIP-55 120s 授权加 NIP-46 重试等外部签名器回退场景；
+     * 超时按发布失败处理，让上层落到草稿态可重发。
+     */
+    private const val REVIEW_PUBLISH_TIMEOUT_MS = 240_000L
 
     /**
      * 与 UI 生命周期无关的发布：关弹窗/退回正文也不中断。
@@ -74,7 +77,7 @@ object NostrReviewPublisher {
             ?.let(NostrReviewClient::normalizeContent)
             ?.takeIf { it.isNotEmpty() }
             ?: throw IllegalArgumentException("Paragraph is unavailable")
-        val signer = NostrSigners.current()
+        var signer = NostrSigners.current()
             ?: throw IllegalStateException("Connect a Nostr signer before posting")
         val createdAt = System.currentTimeMillis() / 1000
         val bookIdentifier = NostrReviewClient.bookIdentifierV2(book.name, book.author)
@@ -102,18 +105,26 @@ object NostrReviewPublisher {
             excerptId = published.event.getString("id")
             excerptRelay = published.acceptedRelays.firstOrNull()
             AppLog.put("段评摘录新建 id=$excerptId relay=${excerptRelay ?: "-"}", tag = "Nostr")
-            ensureExcerptPersisted(signer, published.event, listOfNotNull(excerptRelay))
+            signer = published.signer
+            ensureExcerptPersisted(published.signer, published.event, listOfNotNull(excerptRelay))
         }
         val commentEvent = JSONObject()
             .put("kind", 1111)
             .put("content", text)
             .put("created_at", createdAt + 1)
             .put("tags", commentTags(bookIdentifier, excerptId, signer.userPubkey, excerptRelay))
-        val publishedComment = signAndPublish(signer, commentEvent, listOfNotNull(excerptRelay))
+        val publishedComment = signAndPublish(
+            signer,
+            commentEvent,
+            listOfNotNull(excerptRelay),
+            rebuildTags = { pubkey ->
+                commentTags(bookIdentifier, excerptId, pubkey, excerptRelay)
+            }
+        )
         return PublishedComment(
             event = publishedComment.event,
             rootExcerptId = excerptId,
-            rootExcerptPubkey = signer.userPubkey
+            rootExcerptPubkey = publishedComment.signer.userPubkey
         )
     }
 
@@ -155,6 +166,7 @@ object NostrReviewPublisher {
         val createdAt = System.currentTimeMillis() / 1000
         // 被引用的摘录/父评论所在中继：既作为 relay hint 写入标签，也额外投递过去。
         val referencedRelays = NostrReviewClient.findEventRelays(listOf(rootExcerptId, parentCommentId))
+        val bookIdentifier = NostrReviewClient.bookIdentifierV2(book.name, book.author)
         val published = signAndPublish(
             signer,
             JSONObject()
@@ -164,7 +176,7 @@ object NostrReviewPublisher {
                 .put(
                     "tags",
                     replyTags(
-                        bookIdentifier = NostrReviewClient.bookIdentifierV2(book.name, book.author),
+                        bookIdentifier = bookIdentifier,
                         rootExcerptId = rootExcerptId,
                         rootExcerptPubkey = rootExcerptPubkey,
                         parentCommentId = parentCommentId,
@@ -173,7 +185,18 @@ object NostrReviewPublisher {
                         parentCommentRelay = referencedRelays[parentCommentId]
                     )
                 ),
-            extraRelays = referencedRelays.values.toList()
+            extraRelays = referencedRelays.values.toList(),
+            rebuildTags = { pubkey ->
+                replyTags(
+                    bookIdentifier = bookIdentifier,
+                    rootExcerptId = rootExcerptId,
+                    rootExcerptPubkey = rootExcerptPubkey,
+                    parentCommentId = parentCommentId,
+                    parentAuthorPubkey = parentAuthorPubkey,
+                    rootExcerptRelay = referencedRelays[rootExcerptId],
+                    parentCommentRelay = referencedRelays[parentCommentId]
+                )
+            }
         )
         return PublishedComment(
             event = published.event,
@@ -195,7 +218,8 @@ object NostrReviewPublisher {
                 .put(
                     "tags", reactionTags(commentId, authorPubkey, commentRelay)
                 ),
-            extraRelays = listOfNotNull(commentRelay)
+            extraRelays = listOfNotNull(commentRelay),
+            rebuildTags = { reactionTags(commentId, authorPubkey, commentRelay) }
         )
         return published.event.getString("id")
     }
@@ -281,12 +305,19 @@ object NostrReviewPublisher {
         .put(JSONArray().put("p").put(authorPubkey))
         .put(clientTag())
 
-    /** 已签名并投递的事件，以及哪些中继接受了它（供上层写 relay hint/扩大后续投递范围）。 */
-    private data class Published(val event: JSONObject, val acceptedRelays: Set<String>)
+    /**
+     * 已签名并投递的事件、完成签名的签名器，以及哪些中继接受了它
+     * （供上层写 relay hint/扩大后续投递范围）。
+     */
+    private data class Published(
+        val event: JSONObject,
+        val signer: NostrSignerBackend,
+        val acceptedRelays: Set<String>
+    )
 
     /**
-     * 发布目标：签名器会话中继 ∪ 读取中继（会话+已配置/缓存），再并上被引用事件所在中继；
-     * 去重且顺序稳定。
+     * 发布目标：签名器会话中继 ∪ 读取中继（会话+已配置/缓存），
+     * 再并上被引用事件所在中继；去重且顺序稳定。
      */
     private fun publishTargets(
         signer: NostrSignerBackend,
@@ -296,9 +327,31 @@ object NostrReviewPublisher {
     private suspend fun signAndPublish(
         signer: NostrSignerBackend,
         unsignedEvent: JSONObject,
-        extraRelays: List<String> = emptyList()
+        extraRelays: List<String> = emptyList(),
+        rebuildTags: ((String) -> JSONArray)? = null
     ): Published {
-        val signed = signer.sign(unsignedEvent)
+        var effectiveSigner = signer
+        var expectedUnsignedEvent = unsignedEvent
+        val signed = runCatching { signer.sign(unsignedEvent) }.getOrElse { e ->
+            if (!NostrSigners.isNip55Signer(signer) ||
+                !NostrSigners.canFallBackToNip46() ||
+                isSignerRejection(e)
+            ) {
+                throw e
+            }
+            NostrSigners.markNip55Unavailable()
+            val fallback = NostrSigners.fallbackNip46Signer() ?: throw e
+            val fallbackUnsignedEvent = rebuildTags?.let { rebuild ->
+                JSONObject(unsignedEvent.toString()).put("tags", rebuild(fallback.userPubkey))
+            } ?: unsignedEvent
+            AppLog.put(
+                "NIP-55 签名失败，改用 NIP-46 重试 kind=${unsignedEvent.optInt("kind")}",
+                tag = "Nostr"
+            )
+            effectiveSigner = fallback
+            expectedUnsignedEvent = fallbackUnsignedEvent
+            fallback.sign(fallbackUnsignedEvent)
+        }
         val signedTags = signed.optJSONArray("tags") ?: JSONArray()
         val parsedTags = (0 until signedTags.length()).map { index ->
             val tag = signedTags.getJSONArray(index)
@@ -306,11 +359,13 @@ object NostrReviewPublisher {
         }
         val kind = unsignedEvent.getInt("kind")
         require(signed.optInt("kind", -1) == kind) { "Signer changed the requested event kind" }
-        require(signed.optString("pubkey") == signer.userPubkey) { "Signer returned an unexpected public key" }
-        require(signed.optString("content") == unsignedEvent.getString("content")) {
+        require(signed.optString("pubkey") == effectiveSigner.userPubkey) {
+            "Signer returned an unexpected public key"
+        }
+        require(signed.optString("content") == expectedUnsignedEvent.getString("content")) {
             "Signer changed the requested event content"
         }
-        require(parsedTags == jsonTagsToLists(unsignedEvent.getJSONArray("tags"))) {
+        require(parsedTags == jsonTagsToLists(expectedUnsignedEvent.getJSONArray("tags"))) {
             "Signer changed the requested event tags"
         }
         require(
@@ -324,9 +379,9 @@ object NostrReviewPublisher {
                 signature = signed.getString("sig")
             )
         ) { "Signer returned an invalid Nostr signature" }
-        val outcome = NostrNip46Transport.publishAndCollect(publishTargets(signer, extraRelays), signed)
+        val outcome = NostrNip46Transport.publishAndCollect(publishTargets(effectiveSigner, extraRelays), signed)
         logPublishOutcome(kind, signed.getString("id"), outcome)
-        return Published(signed, outcome.acceptedRelays)
+        return Published(signed, effectiveSigner, outcome.acceptedRelays)
     }
 
     /** 发布结果日志：只打 kind/id/中继与简短原因，不涉签名/密文。 */
@@ -351,4 +406,8 @@ object NostrReviewPublisher {
             val tag = tags.getJSONArray(index)
             (0 until tag.length()).map { tag.getString(it) }
         }
+
+    private fun isSignerRejection(e: Throwable): Boolean =
+        generateSequence<Throwable?>(e) { it.cause }
+            .any { it.message?.contains("The signer request was rejected", ignoreCase = true) == true }
 }

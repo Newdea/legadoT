@@ -61,27 +61,75 @@ private class Nip55SignerBackend(
 }
 
 /**
- * 当前使用的签名器：两个账号可同时保留，以 [NostrSignerStore.activeSigner] 为准（连接谁就用谁）；
- * 记录的账号缺失时回退到另一个。
+ * 当前使用的签名器：两个账号可同时保留，本进程首次读取时优先 NIP-55，之后沿用本进程的选择，
+ * 直到 [resetSessionChoice] 重新确定或 [markNip55Unavailable] 切换到 NIP-46。
  */
 object NostrSigners {
 
-    fun current(): NostrSignerBackend? {
-        val session = NostrSignerStore.load()
-        val external = NostrSignerStore.loadExternal()
-        val preferExternal = NostrSignerStore.activeSigner == NostrSignerStore.SIGNER_NIP55
-        val preferred = if (preferExternal) external else session
-        val fallback = if (preferExternal) session else external
-        return when (preferred) {
-            is NostrSignerStore.ExternalAccount -> Nip55SignerBackend(preferred)
-            is NostrSignerStore.Session -> Nip46SignerBackend(preferred)
-            else -> when (fallback) {
-                is NostrSignerStore.ExternalAccount -> Nip55SignerBackend(fallback)
-                is NostrSignerStore.Session -> Nip46SignerBackend(fallback)
-                else -> null
+    private const val CHOICE_UNRESOLVED = "unresolved"
+    private val choiceLock = Any()
+
+    @Volatile
+    private var processChoice: String? = CHOICE_UNRESOLVED
+
+    fun resetSessionChoice() {
+        synchronized(choiceLock) {
+            processChoice = CHOICE_UNRESOLVED
+        }
+    }
+
+    fun selectSessionChoice(signer: String?) {
+        synchronized(choiceLock) {
+            processChoice = signer ?: CHOICE_UNRESOLVED
+        }
+    }
+
+    fun markNip55Unavailable() {
+        synchronized(choiceLock) {
+            val external = NostrSignerStore.loadExternal()
+            val session = NostrSignerStore.load()
+            if (external != null && session != null) {
+                processChoice = NostrSignerStore.SIGNER_NIP46
             }
         }
     }
 
+    fun current(): NostrSignerBackend? {
+        val session = NostrSignerStore.load()
+        val external = NostrSignerStore.loadExternal()
+        val choice = resolveChoice(session, external)
+        return when (choice) {
+            NostrSignerStore.SIGNER_NIP55 -> external?.let(::Nip55SignerBackend)
+            NostrSignerStore.SIGNER_NIP46 -> session?.let(::Nip46SignerBackend)
+            else -> null
+        }
+    }
+
     fun currentPubkey(): String? = current()?.userPubkey
+
+    fun hasUsableSigner(): Boolean = current() != null
+
+    fun isNip55Signer(signer: NostrSignerBackend): Boolean = signer is Nip55SignerBackend
+
+    fun canFallBackToNip46(): Boolean = NostrSignerStore.load() != null
+
+    fun fallbackNip46Signer(): NostrSignerBackend? = NostrSignerStore.load()?.let(::Nip46SignerBackend)
+
+    private fun resolveChoice(
+        session: NostrSignerStore.Session?,
+        external: NostrSignerStore.ExternalAccount?
+    ): String? {
+        val choice = processChoice
+        if (choice != CHOICE_UNRESOLVED) return choice
+        return synchronized(choiceLock) {
+            if (processChoice == CHOICE_UNRESOLVED) {
+                processChoice = when {
+                    external != null -> NostrSignerStore.SIGNER_NIP55
+                    session != null -> NostrSignerStore.SIGNER_NIP46
+                    else -> null
+                }
+            }
+            processChoice
+        }
+    }
 }

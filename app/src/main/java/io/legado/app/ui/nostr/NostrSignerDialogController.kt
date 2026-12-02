@@ -18,6 +18,7 @@ import io.legado.app.help.nostr.NostrNip55
 import io.legado.app.help.nostr.NostrProfileStore
 import io.legado.app.help.nostr.NostrRelays
 import io.legado.app.help.nostr.NostrSignerStore
+import io.legado.app.help.nostr.NostrSigners
 import io.legado.app.lib.dialogs.alert
 import io.legado.app.utils.QRCodeUtils
 import io.legado.app.lib.theme.primaryTextColor
@@ -276,6 +277,7 @@ class NostrSignerDialogController(
     /** 切换当前使用的签名器；两个签名器可同时保留，连接谁就用谁。 */
     private fun activateSigner(signer: String) {
         NostrSignerStore.activeSigner = signer
+        NostrSigners.selectSessionChoice(signer)
         onSignerChanged()
         postEvent(EventBus.REFRESH_REVIEW_SUMMARY, "")
         fragment.requireContext().toastOnUi(R.string.nostr_signer_switched)

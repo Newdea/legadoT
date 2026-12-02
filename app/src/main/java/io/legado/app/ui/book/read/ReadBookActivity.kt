@@ -2101,7 +2101,7 @@ class ReadBookActivity : BaseReadBookActivity(),
                 book,
                 chapter.title,
                 paragraphs,
-                allowCreatingComments = NostrSigners.current() != null
+                allowCreatingComments = NostrSigners.hasUsableSigner()
             )
         }.onSuccess(Main) { summary ->
             synchronized(nostrReviewSummaryLoadingKeys) {
@@ -2181,7 +2181,7 @@ class ReadBookActivity : BaseReadBookActivity(),
                 book,
                 textChapter.chapter.title,
                 paragraphs,
-                allowCreatingComments = NostrSigners.current() != null
+                allowCreatingComments = NostrSigners.hasUsableSigner()
             )
         }.onSuccess(Main) { summary ->
             synchronized(reviewSummaryPrefetchingKeys) {

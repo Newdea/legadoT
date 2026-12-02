@@ -1009,7 +1009,7 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
      * 连接成功后接续执行原动作。
      */
     private fun requireNostrSigner(action: () -> Unit) {
-        if (NostrSigners.current() != null) {
+        if (NostrSigners.hasUsableSigner()) {
             action()
             return
         }
@@ -1027,7 +1027,7 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
     private fun onWriteCommentAction() = requireNostrSigner { showNostrCommentEditor() }
 
     private fun resumePendingSignerAction() {
-        if (NostrSigners.current() == null) return
+        if (!NostrSigners.hasUsableSigner()) return
         val action = pendingSignerAction ?: return
         pendingSignerAction = null
         runOnUiIfAlive { action() }

@@ -88,6 +88,7 @@ object NostrSignerStore {
         val encrypted = cipher.iv + cipher.doFinal(json)
         preferences.edit().putString(preferenceKey, Base64.encodeToString(encrypted, Base64.NO_WRAP)).apply()
         activeSigner = SIGNER_NIP46
+        NostrSigners.selectSessionChoice(SIGNER_NIP46)
     }
 
     fun load(): Session? = runCatching {
@@ -119,6 +120,7 @@ object NostrSignerStore {
                 .toString()
         ).apply()
         activeSigner = SIGNER_NIP55
+        NostrSigners.selectSessionChoice(SIGNER_NIP55)
     }
 
     fun loadExternal(): ExternalAccount? = runCatching {
@@ -135,6 +137,7 @@ object NostrSignerStore {
         if (activeSigner == SIGNER_NIP55) {
             activeSigner = if (load() != null) SIGNER_NIP46 else null
         }
+        NostrSigners.resetSessionChoice()
     }
 
     fun clear() {
@@ -144,6 +147,7 @@ object NostrSignerStore {
         if (activeSigner == SIGNER_NIP46) {
             activeSigner = if (loadExternal() != null) SIGNER_NIP55 else null
         }
+        NostrSigners.resetSessionChoice()
     }
 
     private fun getOrCreateKey(): SecretKey {
