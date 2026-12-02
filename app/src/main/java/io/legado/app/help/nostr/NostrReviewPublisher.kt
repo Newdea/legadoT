@@ -408,6 +408,8 @@ object NostrReviewPublisher {
         }
 
     private fun isSignerRejection(e: Throwable): Boolean =
-        generateSequence<Throwable?>(e) { it.cause }
-            .any { it.message?.contains("The signer request was rejected", ignoreCase = true) == true }
+        generateSequence(e) { current -> current.cause }
+            .any { current ->
+                current.message?.contains("The signer request was rejected", ignoreCase = true) == true
+            }
 }
